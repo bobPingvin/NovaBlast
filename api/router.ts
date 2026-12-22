@@ -797,6 +797,34 @@ function renderPopupCallbackHtml(
 </html>`;
 }
 
+function parseDesktopPort(raw: string | undefined | null): number | null {
+  if (!raw) return null;
+  const trimmed = String(raw).trim();
+  if (!/^\d{4,5}$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num < 1024 || num > 65535) return null;
+  return num;
+}
+
+function renderDesktopCallbackRelayHtml(
+  payload: Record<string, unknown>,
+  desktopPort: number,
+  statusTitle: string,
+  statusSubtitle: string,
+  isSuccess: boolean,
+  avatarUrl?: string
+): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+  const relayUrl = `http://127.0.0.1:${desktopPort}/desktop-callback#${encoded}`;
+  const safeRelayAttr = escapeHtml(relayUrl);
+  const safeRelayJs = JSON.stringify(relayUrl).replace(/</g, '\\u003c');
+  const baseHtml = renderPopupCallbackHtml(payload, statusTitle, statusSubtitle, isSuccess, avatarUrl);
+  return baseHtml.replace(
+    'setTimeout(function() {',
+    `try { window.location.replace(${safeRelayJs}); } catch (e) {}\n      var btn = document.querySelector('button'); if (btn) { btn.textContent = 'Вернуться в NovaBlast'; btn.onclick = function() { window.location.href = ${safeRelayJs}; }; }\n      var linkNote = document.createElement('a'); linkNote.href = "${safeRelayAttr}"; linkNote.style.display = 'none'; document.body.appendChild(linkNote);\n      setTimeout(function() {`
+  );
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
     const rawUrl = req.url || '/';
@@ -816,6 +844,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const method = (req.method || 'GET').toUpperCase();
     const baseUrl = resolveBaseUrl(req, queryParams);
     const httpsFlag = isRequestHttps(req);
+
+    // Allow Tauri v2 desktop WebView origins to call serverless API routes directly
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const allowedTauriOrigins = new Set([
+      'tauri://localhost',
+      'http://tauri.localhost',
+      'https://tauri.localhost',
+    ]);
+    if (allowedTauriOrigins.has(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Vary', 'Origin');
+      if (method === 'OPTIONS') {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+    }
 
     // 1. Steam OpenID URL
     if (pathname === '/api/auth/steam/url' && method === 'GET') {
@@ -1339,6 +1387,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const clientId = (process.env.GITHUB_CLIENT_ID || process.env.CLIENT_ID || '').trim();
       const rawLoginId = getQueryString(queryParams, 'loginId').trim();
       const loginId = /^[a-zA-Z0-9_-]{8,80}$/.test(rawLoginId) ? rawLoginId : crypto.randomUUID();
+      const desktopPort = parseDesktopPort(getQueryString(queryParams, 'desktopPort'));
       const callbackUrl = `${baseUrl}/auth/github/callback`;
 
       if (!clientId) {
@@ -1351,11 +1400,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return;
       }
 
+      const githubState = desktopPort
+        ? signTokenPayload({ loginId, dp: desktopPort, p: 'github' }, 600)
+        : loginId;
+
       const params = new URLSearchParams({
         client_id: clientId,
         redirect_uri: callbackUrl,
         scope: 'read:user user:email',
-        state: loginId,
+        state: githubState,
         prompt: 'select_account',
         allow_signup: 'true',
       });
@@ -1379,21 +1432,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (pathname.startsWith('/auth/github/callback') || pathname.startsWith('/api/auth/github/callback')) {
       const segs = pathname.split('/').filter(Boolean);
       const maybeLoginId = segs[segs.length - 1] !== 'callback' ? segs[segs.length - 1] : '';
-      const rawLoginId = maybeLoginId || getQueryString(queryParams, 'state') || getQueryString(queryParams, 'loginId');
+      const rawState = getQueryString(queryParams, 'state').trim();
+      const statePayload = verifyTokenPayload<{ loginId?: string; dp?: number; p?: string }>(rawState);
+      const desktopPort =
+        statePayload?.p === 'github' && typeof statePayload.dp === 'number'
+          ? parseDesktopPort(String(statePayload.dp))
+          : null;
+      const rawLoginId =
+        maybeLoginId ||
+        (statePayload?.p === 'github' && statePayload.loginId ? statePayload.loginId : '') ||
+        (!rawState.includes('.') ? rawState : '') ||
+        getQueryString(queryParams, 'loginId');
       const loginId = /^[a-zA-Z0-9_-]{8,80}$/.test(rawLoginId.trim()) ? rawLoginId.trim() : '';
 
       const errorParam = getQueryString(queryParams, 'error');
       if (errorParam) {
         const cancelMsg = getQueryString(queryParams, 'error_description') || 'Вход через GitHub был отменён.';
+        const errPayload = { type: 'GITHUB_AUTH_ERROR', loginId, error: cancelMsg };
         sendHtml(
           res,
           400,
-          renderPopupCallbackHtml(
-            { type: 'GITHUB_AUTH_ERROR', loginId, error: cancelMsg },
-            'Вход отменён',
-            'Вы можете закрыть это окно и вернуться в NovaBlast.',
-            false
-          )
+          desktopPort
+            ? renderDesktopCallbackRelayHtml(errPayload, desktopPort, 'Вход отменён', 'Вы можете закрыть это окно и вернуться в NovaBlast.', false)
+            : renderPopupCallbackHtml(errPayload, 'Вход отменён', 'Вы можете закрыть это окно и вернуться в NovaBlast.', false)
         );
         return;
       }
@@ -1512,24 +1573,34 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         });
 
         const sessionToken = signSessionPayload(githubProfile);
+        const successPayload = {
+          type: 'GITHUB_AUTH_SUCCESS',
+          loginId,
+          githubProfile,
+          customToken,
+          sessionToken,
+          firebaseCustomAuthReady: Boolean(customToken),
+        };
 
         sendHtml(
           res,
           200,
-          renderPopupCallbackHtml(
-            {
-              type: 'GITHUB_AUTH_SUCCESS',
-              loginId,
-              githubProfile,
-              customToken,
-              sessionToken,
-              firebaseCustomAuthReady: Boolean(customToken),
-            },
-            `Добро пожаловать, ${githubProfile.name}!`,
-            'Авторизация через GitHub успешно завершена. Окно сейчас закроется.',
-            true,
-            githubProfile.avatarUrl
-          ),
+          desktopPort
+            ? renderDesktopCallbackRelayHtml(
+                successPayload,
+                desktopPort,
+                `Добро пожаловать, ${githubProfile.name}!`,
+                'Передаём авторизацию в настольное приложение NovaBlast...',
+                true,
+                githubProfile.avatarUrl
+              )
+            : renderPopupCallbackHtml(
+                successPayload,
+                `Добро пожаловать, ${githubProfile.name}!`,
+                'Авторизация через GitHub успешно завершена. Окно сейчас закроется.',
+                true,
+                githubProfile.avatarUrl
+              ),
           {
             'Set-Cookie': buildCookieHeader(GITHUB_COOKIE_NAME, sessionToken, SESSION_MAX_AGE_SECONDS, httpsFlag),
           }
@@ -1583,6 +1654,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const clientId = (process.env.X_CLIENT_ID || process.env.TWITTER_CLIENT_ID || '').trim();
       const rawLoginId = getQueryString(queryParams, 'loginId').trim();
       const loginId = /^[a-zA-Z0-9_-]{8,80}$/.test(rawLoginId) ? rawLoginId : crypto.randomUUID();
+      const desktopPort = parseDesktopPort(getQueryString(queryParams, 'desktopPort'));
       const callbackUrl = `${baseUrl}/auth/x/callback`;
 
       if (!clientId) {
@@ -1597,7 +1669,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const codeVerifier = crypto.randomBytes(32).toString('base64url');
       const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-      const signedState = signTokenPayload({ loginId, cv: codeVerifier, p: 'x' }, 600);
+      const signedState = signTokenPayload(
+        desktopPort
+          ? { loginId, cv: codeVerifier, p: 'x', dp: desktopPort }
+          : { loginId, cv: codeVerifier, p: 'x' },
+        600
+      );
 
       const params = new URLSearchParams({
         response_type: 'code',
@@ -1629,7 +1706,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const segs = pathname.split('/').filter(Boolean);
       const maybeLoginId = segs[segs.length - 1] !== 'callback' ? segs[segs.length - 1] : '';
       const rawState = getQueryString(queryParams, 'state').trim();
-      const statePayload = verifyTokenPayload<{ loginId?: string; cv?: string; p?: string }>(rawState);
+      const statePayload = verifyTokenPayload<{ loginId?: string; cv?: string; p?: string; dp?: number }>(rawState);
+      const desktopPort =
+        statePayload?.p === 'x' && typeof statePayload.dp === 'number'
+          ? parseDesktopPort(String(statePayload.dp))
+          : null;
       const rawLoginId =
         maybeLoginId ||
         (statePayload?.p === 'x' && statePayload.loginId ? statePayload.loginId : '') ||
@@ -1641,15 +1722,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const errorParam = getQueryString(queryParams, 'error');
       if (errorParam) {
         const cancelMsg = getQueryString(queryParams, 'error_description') || 'Вход через X был отменён.';
+        const errPayload = { type: 'X_AUTH_ERROR', loginId, error: cancelMsg };
         sendHtml(
           res,
           400,
-          renderPopupCallbackHtml(
-            { type: 'X_AUTH_ERROR', loginId, error: cancelMsg },
-            'Вход отменён',
-            'Вы можете закрыть это окно и вернуться в NovaBlast.',
-            false
-          )
+          desktopPort
+            ? renderDesktopCallbackRelayHtml(errPayload, desktopPort, 'Вход отменён', 'Вы можете закрыть это окно и вернуться в NovaBlast.', false)
+            : renderPopupCallbackHtml(errPayload, 'Вход отменён', 'Вы можете закрыть это окно и вернуться в NovaBlast.', false)
         );
         return;
       }
@@ -1760,24 +1839,34 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         });
 
         const sessionToken = signSessionPayload(xProfile);
+        const successPayload = {
+          type: 'X_AUTH_SUCCESS',
+          loginId,
+          xProfile,
+          customToken,
+          sessionToken,
+          firebaseCustomAuthReady: Boolean(customToken),
+        };
 
         sendHtml(
           res,
           200,
-          renderPopupCallbackHtml(
-            {
-              type: 'X_AUTH_SUCCESS',
-              loginId,
-              xProfile,
-              customToken,
-              sessionToken,
-              firebaseCustomAuthReady: Boolean(customToken),
-            },
-            `Добро пожаловать, ${xProfile.name}!`,
-            'Авторизация через X успешно завершена. Окно сейчас закроется.',
-            true,
-            xProfile.avatarUrl
-          ),
+          desktopPort
+            ? renderDesktopCallbackRelayHtml(
+                successPayload,
+                desktopPort,
+                `Добро пожаловать, ${xProfile.name}!`,
+                'Передаём авторизацию в настольное приложение NovaBlast...',
+                true,
+                xProfile.avatarUrl
+              )
+            : renderPopupCallbackHtml(
+                successPayload,
+                `Добро пожаловать, ${xProfile.name}!`,
+                'Авторизация через X успешно завершена. Окно сейчас закроется.',
+                true,
+                xProfile.avatarUrl
+              ),
           {
             'Set-Cookie': buildCookieHeader(X_COOKIE_NAME, sessionToken, SESSION_MAX_AGE_SECONDS, httpsFlag),
           }
