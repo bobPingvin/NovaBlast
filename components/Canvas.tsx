@@ -1,5 +1,5 @@
 import React, { useRef, useState, useEffect, useMemo } from 'react';
-import { GridState, Coordinates, ToolType, SymmetryAxisType } from '../types';
+import { GridState, Coordinates, ToolType, LineShapeType, SymmetryAxisType } from '../types';
 import { Language, getTranslation } from '../src/l10n';
 import { Ruler, X, Compass, Maximize2, Minimize2, Eye, EyeOff, FlipHorizontal, Columns2, Rows2, Grid2x2, Move, Sparkles, ArrowLeftRight, ArrowUpDown } from 'lucide-react';
 
@@ -7,6 +7,7 @@ interface CanvasProps {
   grid: GridState;
   setGrid: (grid: GridState) => void;
   activeTool: ToolType;
+  lineShape?: LineShapeType;
   activeColor: string;
   setActiveColor: (c: string) => void;
   width: number;
@@ -22,6 +23,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   grid, 
   setGrid, 
   activeTool, 
+  lineShape = 'line',
   activeColor, 
   setActiveColor,
   width,
@@ -35,6 +37,7 @@ export const Canvas: React.FC<CanvasProps> = ({
   const [isDrawing, setIsDrawing] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const onionCanvasRef = useRef<HTMLCanvasElement>(null);
+  const shapePreviewCanvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [hoverCoord, setHoverCoord] = useState<Coordinates | null>(null);
   
@@ -63,10 +66,62 @@ export const Canvas: React.FC<CanvasProps> = ({
 
   // Zoom and Pan State
   const [transform, setTransform] = useState({ x: 0, y: 0, scale: 1 });
+  const transformRef = useRef({ x: 0, y: 0, scale: 1 });
   const [isPanning, setIsPanning] = useState(false);
+  const isPanningRef = useRef(false);
+  const [isAutoPanning, setIsAutoPanning] = useState(false);
+  const panModeRef = useRef<'middle' | 'space' | null>(null);
   const panStart = useRef({ x: 0, y: 0 });
   const [isSpacePressed, setIsSpacePressed] = useState(false);
+  const isSpacePressedRef = useRef(false);
+  const [isShiftPressed, setIsShiftPressed] = useState(false);
+  const isShiftPressedRef = useRef(false);
   const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 600, h: 600 });
+
+  // Live refs so window listeners & rAF auto-pan never hit stale closures
+  const gridRef = useRef<GridState>(grid);
+  const activeToolRef = useRef<ToolType>(activeTool);
+  const lineShapeRef = useRef<LineShapeType>(lineShape);
+  const activeColorRef = useRef<string>(activeColor);
+  const brushSizeRef = useRef<number>(brushSize);
+  const gradientColorsRef = useRef<string[]>(gradientColors);
+  const widthRef = useRef<number>(width);
+  const heightRef = useRef<number>(height);
+  const isDrawingRef = useRef<boolean>(isDrawing);
+  const isDraggingAxisRef = useRef<'x' | 'y' | null>(isDraggingAxis);
+  const hoverCoordRef = useRef<Coordinates | null>(hoverCoord);
+  const lineStartRef = useRef<Coordinates | null>(lineStart);
+  const gradientStartRef = useRef<Coordinates | null>(gradientStart);
+  const gradientMaskRef = useRef<boolean[][] | null>(gradientMask);
+  const rulerStartRef = useRef<Coordinates | null>(rulerStart);
+  const symmetryAxisRef = useRef<SymmetryAxisType>(symmetryAxis);
+  const symmetryAxisXRef = useRef<number>(symmetryAxisX);
+  const symmetryAxisYRef = useRef<number>(symmetryAxisY);
+  const lastPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const autoPanRafRef = useRef<number | null>(null);
+
+  useEffect(() => { gridRef.current = grid; }, [grid]);
+  useEffect(() => { activeToolRef.current = activeTool; }, [activeTool]);
+  useEffect(() => { lineShapeRef.current = lineShape; }, [lineShape]);
+  useEffect(() => { activeColorRef.current = activeColor; }, [activeColor]);
+  useEffect(() => { brushSizeRef.current = brushSize; }, [brushSize]);
+  useEffect(() => { gradientColorsRef.current = gradientColors; }, [gradientColors]);
+  useEffect(() => { widthRef.current = width; }, [width]);
+  useEffect(() => { heightRef.current = height; }, [height]);
+  useEffect(() => { isDrawingRef.current = isDrawing; }, [isDrawing]);
+  useEffect(() => { isDraggingAxisRef.current = isDraggingAxis; }, [isDraggingAxis]);
+  useEffect(() => { hoverCoordRef.current = hoverCoord; }, [hoverCoord]);
+  useEffect(() => { lineStartRef.current = lineStart; }, [lineStart]);
+  useEffect(() => { gradientStartRef.current = gradientStart; }, [gradientStart]);
+  useEffect(() => { gradientMaskRef.current = gradientMask; }, [gradientMask]);
+  useEffect(() => { rulerStartRef.current = rulerStart; }, [rulerStart]);
+  useEffect(() => { symmetryAxisRef.current = symmetryAxis; }, [symmetryAxis]);
+  useEffect(() => { symmetryAxisXRef.current = symmetryAxisX; }, [symmetryAxisX]);
+  useEffect(() => { symmetryAxisYRef.current = symmetryAxisY; }, [symmetryAxisY]);
+  useEffect(() => { transformRef.current = transform; }, [transform]);
+  useEffect(() => { isPanningRef.current = isPanning; }, [isPanning]);
+  useEffect(() => { isSpacePressedRef.current = isSpacePressed; }, [isSpacePressed]);
+  useEffect(() => { isShiftPressedRef.current = isShiftPressed; }, [isShiftPressed]);
 
   // Measure container size with ResizeObserver
   useEffect(() => {
@@ -147,42 +202,118 @@ export const Canvas: React.FC<CanvasProps> = ({
     setLineStart(null);
   }, [activeTool]);
 
-  // Helper to get grid coordinates from mouse event
-  const getGridCoords = (e: React.MouseEvent | MouseEvent): Coordinates | null => {
+  // Helper to get strict inside-canvas grid coordinates from mouse event
+  const getGridCoordsFromClient = (clientX: number, clientY: number): Coordinates | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
-    
+
     const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
     const scaleX = canvas.width / rect.width;
     const scaleY = canvas.height / rect.height;
-    
-    const x = Math.floor((e.clientX - rect.left) * scaleX);
-    const y = Math.floor((e.clientY - rect.top) * scaleY);
-    
-    if (x >= 0 && x < width && y >= 0 && y < height) {
+
+    const x = Math.floor((clientX - rect.left) * scaleX);
+    const y = Math.floor((clientY - rect.top) * scaleY);
+
+    if (x >= 0 && x < widthRef.current && y >= 0 && y < heightRef.current) {
       return { x, y };
     }
     return null;
   };
 
+  // Helper to get clamped grid coordinates even when pointer leaves canvas bounds during drawing
+  const getClampedGridCoordsFromClient = (
+    clientX: number,
+    clientY: number,
+    shiftX: number = 0,
+    shiftY: number = 0
+  ): Coordinates | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+
+    const rawX = Math.floor((clientX - (rect.left + shiftX)) * scaleX);
+    const rawY = Math.floor((clientY - (rect.top + shiftY)) * scaleY);
+
+    const x = Math.max(0, Math.min(widthRef.current - 1, rawX));
+    const y = Math.max(0, Math.min(heightRef.current - 1, rawY));
+    return { x, y };
+  };
+
+  const getGridCoords = (e: React.MouseEvent | MouseEvent): Coordinates | null => {
+    return getGridCoordsFromClient(e.clientX, e.clientY);
+  };
+
   // Reset transform when dimensions change significantly
   useEffect(() => {
-    setTransform({ x: 0, y: 0, scale: 1 });
+    const next = { x: 0, y: 0, scale: 1 };
+    transformRef.current = next;
+    setTransform(next);
   }, [width, height]);
 
-  // Spacebar Listener
+  // Spacebar Listener (guarded against typing inside inputs/textareas)
   useEffect(() => {
+    const isTypingTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !e.repeat) setIsSpacePressed(true);
+      if (e.key === 'Shift') {
+        isShiftPressedRef.current = true;
+        setIsShiftPressed(true);
+      }
+      if (isTypingTarget(e.target)) return;
+      if (e.code === 'Space' && !e.repeat) {
+        isSpacePressedRef.current = true;
+        setIsSpacePressed(true);
+      }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') setIsSpacePressed(false);
+      if (e.key === 'Shift') {
+        isShiftPressedRef.current = false;
+        setIsShiftPressed(false);
+      }
+      if (e.code === 'Space') {
+        isSpacePressedRef.current = false;
+        setIsSpacePressed(false);
+        if (panModeRef.current === 'space') {
+          panModeRef.current = null;
+          isPanningRef.current = false;
+          setIsPanning(false);
+        }
+      }
     };
+    const handleWindowBlur = () => {
+      isSpacePressedRef.current = false;
+      setIsSpacePressed(false);
+      isShiftPressedRef.current = false;
+      setIsShiftPressed(false);
+      panModeRef.current = null;
+      isPanningRef.current = false;
+      setIsPanning(false);
+      setIsAutoPanning(false);
+      isDrawingRef.current = false;
+      setIsDrawing(false);
+      isDraggingAxisRef.current = null;
+      setIsDraggingAxis(null);
+      lastDrawCoord.current = null;
+    };
+
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleWindowBlur);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleWindowBlur);
     };
   }, []);
 
@@ -322,6 +453,23 @@ export const Canvas: React.FC<CanvasProps> = ({
     return changed;
   };
 
+  // Resolve endpoint when Shift constrains Square/Circle shapes to equal width & height
+  const resolveShapeEnd = (
+    start: Coordinates,
+    end: Coordinates,
+    shape: LineShapeType,
+    shiftPressed: boolean
+  ): Coordinates => {
+    if (!shiftPressed || shape === 'line') return end;
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const side = Math.max(Math.abs(dx), Math.abs(dy));
+    return {
+      x: start.x + (dx >= 0 ? side : -side),
+      y: start.y + (dy >= 0 ? side : -side),
+    };
+  };
+
   // Calculate Bresenham pixel coordinates with brush size
   const getLinePixels = (x0: number, y0: number, x1: number, y1: number, bSize: number): Coordinates[] => {
     const points: Coordinates[] = [];
@@ -359,6 +507,107 @@ export const Canvas: React.FC<CanvasProps> = ({
       const e2 = 2 * err;
       if (e2 > -dy) { err -= dy; cx += sx; }
       if (e2 < dx) { err += dx; cy += sy; }
+    }
+
+    return points;
+  };
+
+  // Calculate pixel-art shape coordinates (Line, Square/Rectangle, Circle/Ellipse)
+  const getShapePixels = (
+    start: Coordinates,
+    rawEnd: Coordinates,
+    shape: LineShapeType,
+    bSize: number,
+    shiftPressed: boolean
+  ): Coordinates[] => {
+    const end = resolveShapeEnd(start, rawEnd, shape, shiftPressed);
+    if (shape === 'line') {
+      return getLinePixels(start.x, start.y, end.x, end.y, bSize);
+    }
+
+    const points: Coordinates[] = [];
+    const visited = new Set<string>();
+    const offset = Math.floor(bSize / 2);
+
+    const addBrush = (cx: number, cy: number) => {
+      for (let dy = 0; dy < bSize; dy++) {
+        for (let dx = 0; dx < bSize; dx++) {
+          const tx = cx - offset + dx;
+          const ty = cy - offset + dy;
+          if (tx >= 0 && tx < width && ty >= 0 && ty < height) {
+            const key = `${tx},${ty}`;
+            if (!visited.has(key)) {
+              visited.add(key);
+              points.push({ x: tx, y: ty });
+            }
+          }
+        }
+      }
+    };
+
+    const minX = Math.min(start.x, end.x);
+    const maxX = Math.max(start.x, end.x);
+    const minY = Math.min(start.y, end.y);
+    const maxY = Math.max(start.y, end.y);
+
+    if (shape === 'square') {
+      for (let x = minX; x <= maxX; x++) {
+        addBrush(x, minY);
+        if (maxY !== minY) addBrush(x, maxY);
+      }
+      for (let y = minY + 1; y < maxY; y++) {
+        addBrush(minX, y);
+        if (maxX !== minX) addBrush(maxX, y);
+      }
+      return points;
+    }
+
+    // Circle / Ellipse using Zingl's integer midpoint ellipse algorithm
+    const rawW = maxX - minX;
+    const rawH = maxY - minY;
+    if (rawW === 0 || rawH === 0) {
+      return getLinePixels(minX, minY, maxX, maxY, bSize);
+    }
+
+    let xa = minX;
+    let ya = minY;
+    let xb = maxX;
+    let yb = maxY;
+    let a = rawW;
+    const b = rawH;
+    let b1 = b & 1;
+    let dx = 4 * (1 - a) * b * b;
+    let dy = 4 * (b1 + 1) * a * a;
+    let err = dx + dy + b1 * a * a;
+
+    let yStart = ya + Math.floor((b + 1) / 2);
+    let yBottom = yStart - b1;
+    const a8 = 8 * a * a;
+    const b8 = 8 * b * b;
+
+    do {
+      addBrush(xb, yStart);
+      addBrush(xa, yStart);
+      addBrush(xa, yBottom);
+      addBrush(xb, yBottom);
+      const e2 = 2 * err;
+      if (e2 <= dy) {
+        yStart++;
+        yBottom--;
+        err += (dy += a8);
+      }
+      if (e2 >= dx || 2 * err > dy) {
+        xa++;
+        xb--;
+        err += (dx += b8);
+      }
+    } while (xa <= xb);
+
+    while (yStart - yBottom < b) {
+      addBrush(Math.max(minX, xa - 1), yStart);
+      addBrush(Math.min(maxX, xb + 1), yStart++);
+      addBrush(Math.max(minX, xa - 1), yBottom);
+      addBrush(Math.min(maxX, xb + 1), yBottom--);
     }
 
     return points;
@@ -552,99 +801,278 @@ export const Canvas: React.FC<CanvasProps> = ({
     if (changed) setGrid(newGrid);
   };
 
-  const handleMouseDown = (x: number, y: number, e: React.MouseEvent) => {
-    if (e.button === 1 || (e.button === 0 && isSpacePressed)) {
-      e.preventDefault();
-      setIsPanning(true);
-      panStart.current = { x: e.clientX, y: e.clientY };
-      return;
+  // Helper to compute symmetric points from live refs (used in window listeners & auto-pan)
+  const getSymmetricPointsLive = (x: number, y: number): Coordinates[] => {
+    const w = widthRef.current;
+    const h = heightRef.current;
+    const axis = symmetryAxisRef.current;
+    const axisX = symmetryAxisXRef.current;
+    const axisY = symmetryAxisYRef.current;
+
+    const pts: Coordinates[] = [{ x, y }];
+    const mirX = Math.round(2 * axisX - 1 - x);
+    const mirY = Math.round(2 * axisY - 1 - y);
+    const hasMirX = mirX >= 0 && mirX < w && mirX !== x;
+    const hasMirY = mirY >= 0 && mirY < h && mirY !== y;
+
+    if (axis === 'vertical') {
+      if (hasMirX) pts.push({ x: mirX, y });
+    } else if (axis === 'horizontal') {
+      if (hasMirY) pts.push({ x, y: mirY });
+    } else if (axis === 'dual') {
+      if (hasMirX) pts.push({ x: mirX, y });
+      if (hasMirY) pts.push({ x, y: mirY });
+      if (hasMirX && hasMirY) pts.push({ x: mirX, y: mirY });
+    }
+    return pts;
+  };
+
+  const applyPaintLive = (x: number, y: number, gridToMutate: GridState): boolean => {
+    const tool = activeToolRef.current;
+    const color = activeColorRef.current;
+    const bSize = brushSizeRef.current;
+    const w = widthRef.current;
+    const h = heightRef.current;
+
+    if (tool === ToolType.PICKER) {
+      if (x >= 0 && x < w && y >= 0 && y < h) {
+        const currentColor = gridToMutate[y][x];
+        if (currentColor) setActiveColor(currentColor);
+      }
+      return false;
     }
 
-    if (e.button === 0) {
-      if (activeTool === ToolType.FILL) {
-        handleFloodFill(x, y);
-      } else if (activeTool === ToolType.GRADIENT) {
-        setIsDrawing(true);
-        setGradientStart({ x, y });
-        setGradientMask(getFloodFillMask(x, y, grid));
-      } else if (activeTool === ToolType.LINE) {
-        setIsDrawing(true);
-        setLineStart({ x, y });
-      } else if (activeTool === ToolType.RULER) {
-        setIsDrawing(true);
-        setRulerStart({ x, y });
-        setRulerEnd({ x, y });
-      } else if (activeTool === ToolType.MIRROR) {
-        setIsDrawing(true);
-        lastDrawCoord.current = { x, y };
-        const newGrid = cloneGrid(grid);
+    let changed = false;
+    const offset = Math.floor(bSize / 2);
+
+    for (let dy = 0; dy < bSize; dy++) {
+      for (let dx = 0; dx < bSize; dx++) {
+        const targetX = x - offset + dx;
+        const targetY = y - offset + dy;
+        if (targetX >= 0 && targetX < w && targetY >= 0 && targetY < h) {
+          const currentColor = gridToMutate[targetY][targetX];
+          if (tool === ToolType.PEN || tool === ToolType.MIRROR) {
+            if (currentColor !== color) {
+              gridToMutate[targetY][targetX] = color;
+              changed = true;
+            }
+          } else if (tool === ToolType.ERASER) {
+            if (currentColor !== null) {
+              gridToMutate[targetY][targetX] = null;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    return changed;
+  };
+
+  const paintLineLive = (x0: number, y0: number, x1: number, y1: number, currentGrid: GridState): GridState | null => {
+    const newGrid = cloneGrid(currentGrid);
+    let changed = false;
+
+    const dx = Math.abs(x1 - x0);
+    const dy = Math.abs(y1 - y0);
+    const sx = x0 < x1 ? 1 : -1;
+    const sy = y0 < y1 ? 1 : -1;
+    let err = dx - dy;
+
+    let cx = x0;
+    let cy = y0;
+
+    while (true) {
+      if (applyPaintLive(cx, cy, newGrid)) {
+        changed = true;
+      }
+      if (cx === x1 && cy === y1) break;
+      const e2 = 2 * err;
+      if (e2 > -dy) { err -= dy; cx += sx; }
+      if (e2 < dx) { err += dx; cy += sy; }
+    }
+    return changed ? newGrid : null;
+  };
+
+  const applyDrawMoveRef = useRef<(x: number, y: number) => void>(() => {});
+  applyDrawMoveRef.current = (x: number, y: number) => {
+    hoverCoordRef.current = { x, y };
+    setHoverCoord({ x, y });
+
+    if (!isDrawingRef.current || isPanningRef.current) return;
+
+    const tool = activeToolRef.current;
+    if (tool === ToolType.PEN || tool === ToolType.ERASER) {
+      if (lastDrawCoord.current) {
+        if (lastDrawCoord.current.x === x && lastDrawCoord.current.y === y) return;
+        const newGrid = paintLineLive(lastDrawCoord.current.x, lastDrawCoord.current.y, x, y, gridRef.current);
+        if (newGrid) {
+          gridRef.current = newGrid;
+          setGrid(newGrid);
+        }
+      } else {
+        const newGrid = cloneGrid(gridRef.current);
+        if (applyPaintLive(x, y, newGrid)) {
+          gridRef.current = newGrid;
+          setGrid(newGrid);
+        }
+      }
+      lastDrawCoord.current = { x, y };
+    } else if (tool === ToolType.MIRROR) {
+      if (lastDrawCoord.current) {
+        if (lastDrawCoord.current.x === x && lastDrawCoord.current.y === y) return;
+        const p0 = lastDrawCoord.current;
+        const p1 = { x, y };
+        const p0Sym = getSymmetricPointsLive(p0.x, p0.y);
+        const p1Sym = getSymmetricPointsLive(p1.x, p1.y);
+
+        let nextGrid = cloneGrid(gridRef.current);
         let changed = false;
-        const symPoints = getSymmetricPoints(x, y);
-        for (const pt of symPoints) {
-          if (applyPaint(pt.x, pt.y, newGrid)) {
+        const minLen = Math.min(p0Sym.length, p1Sym.length);
+        for (let i = 0; i < minLen; i++) {
+          const g = paintLineLive(p0Sym[i].x, p0Sym[i].y, p1Sym[i].x, p1Sym[i].y, nextGrid);
+          if (g) {
+            nextGrid = g;
             changed = true;
           }
         }
         if (changed) {
-          setGrid(newGrid);
+          gridRef.current = nextGrid;
+          setGrid(nextGrid);
         }
       } else {
-        setIsDrawing(true);
-        lastDrawCoord.current = { x, y };
-        const newGrid = cloneGrid(grid);
-        if (applyPaint(x, y, newGrid)) {
+        const newGrid = cloneGrid(gridRef.current);
+        let changed = false;
+        const pts = getSymmetricPointsLive(x, y);
+        for (const pt of pts) {
+          if (applyPaintLive(pt.x, pt.y, newGrid)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          gridRef.current = newGrid;
           setGrid(newGrid);
         }
       }
+      lastDrawCoord.current = { x, y };
+    } else if (tool === ToolType.RULER && rulerStartRef.current) {
+      setRulerEnd({ x, y });
     }
   };
 
-  const handleMouseEnter = (x: number, y: number) => {
-    setHoverCoord({ x, y });
-    if (isDrawing && !isPanning) {
-      if (activeTool === ToolType.PEN || activeTool === ToolType.ERASER) {
-        if (lastDrawCoord.current) {
-          const newGrid = paintLine(lastDrawCoord.current.x, lastDrawCoord.current.y, x, y, grid);
-          if (newGrid) setGrid(newGrid);
-        } else {
-          const newGrid = cloneGrid(grid);
-          if (applyPaint(x, y, newGrid)) {
-            setGrid(newGrid);
+  const commitActiveToolRef = useRef<(endCoord: Coordinates | null) => void>(() => {});
+  commitActiveToolRef.current = (endCoord: Coordinates | null) => {
+    const tool = activeToolRef.current;
+    if (isDrawingRef.current && endCoord) {
+      if (tool === ToolType.GRADIENT && gradientStartRef.current && gradientMaskRef.current) {
+        applyGradient(gradientStartRef.current, endCoord, gradientMaskRef.current);
+      } else if (tool === ToolType.LINE && lineStartRef.current) {
+        const points = getShapePixels(
+          lineStartRef.current,
+          endCoord,
+          lineShapeRef.current,
+          brushSizeRef.current,
+          isShiftPressedRef.current
+        );
+        const newGrid = cloneGrid(gridRef.current);
+        let changed = false;
+        for (const pt of points) {
+          if (newGrid[pt.y][pt.x] !== activeColorRef.current) {
+            newGrid[pt.y][pt.x] = activeColorRef.current;
+            changed = true;
           }
         }
-        lastDrawCoord.current = { x, y };
-      } else if (activeTool === ToolType.MIRROR) {
-        if (lastDrawCoord.current) {
-          const p0 = lastDrawCoord.current;
-          const p1 = { x, y };
-          const p0Sym = getSymmetricPoints(p0.x, p0.y);
-          const p1Sym = getSymmetricPoints(p1.x, p1.y);
+        if (changed) {
+          gridRef.current = newGrid;
+          setGrid(newGrid);
+        }
+      } else if (tool === ToolType.RULER && rulerStartRef.current) {
+        setRulerEnd(endCoord);
+      }
+    }
 
-          let nextGrid = cloneGrid(grid);
-          let changed = false;
-          const minLen = Math.min(p0Sym.length, p1Sym.length);
-          for (let i = 0; i < minLen; i++) {
-            const g = paintLine(p0Sym[i].x, p0Sym[i].y, p1Sym[i].x, p1Sym[i].y, nextGrid);
-            if (g) {
-              nextGrid = g;
-              changed = true;
-            }
-          }
-          if (changed) setGrid(nextGrid);
-        } else {
-          const newGrid = cloneGrid(grid);
-          let changed = false;
-          const pts = getSymmetricPoints(x, y);
-          for (const pt of pts) {
-            if (applyPaint(pt.x, pt.y, newGrid)) {
-              changed = true;
-            }
-          }
-          if (changed) setGrid(newGrid);
-        }
-        lastDrawCoord.current = { x, y };
-      } else if (activeTool === ToolType.RULER && rulerStart) {
+    gradientStartRef.current = null;
+    gradientMaskRef.current = null;
+    lineStartRef.current = null;
+    isDrawingRef.current = false;
+    lastDrawCoord.current = null;
+
+    setGradientStart(null);
+    setGradientMask(null);
+    setLineStart(null);
+    setIsDrawing(false);
+    setIsAutoPanning(false);
+  };
+
+  const startPan = (mode: 'middle' | 'space', e: React.MouseEvent) => {
+    e.preventDefault();
+    panModeRef.current = mode;
+    isPanningRef.current = true;
+    setIsPanning(true);
+    setIsAutoPanning(false);
+    panStart.current = { x: e.clientX, y: e.clientY };
+  };
+
+  const handleMouseDown = (x: number, y: number, e: React.MouseEvent) => {
+    if (e.button === 1) {
+      startPan('middle', e);
+      return;
+    }
+    if (e.button === 0 && isSpacePressedRef.current) {
+      startPan('space', e);
+      return;
+    }
+
+    if (e.button === 0) {
+      lastPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
+      hoverCoordRef.current = { x, y };
+      setHoverCoord({ x, y });
+
+      if (activeTool === ToolType.FILL) {
+        handleFloodFill(x, y);
+      } else if (activeTool === ToolType.GRADIENT) {
+        const mask = getFloodFillMask(x, y, gridRef.current);
+        isDrawingRef.current = true;
+        gradientStartRef.current = { x, y };
+        gradientMaskRef.current = mask;
+        setIsDrawing(true);
+        setGradientStart({ x, y });
+        setGradientMask(mask);
+      } else if (activeTool === ToolType.LINE) {
+        isDrawingRef.current = true;
+        lineStartRef.current = { x, y };
+        setIsDrawing(true);
+        setLineStart({ x, y });
+      } else if (activeTool === ToolType.RULER) {
+        isDrawingRef.current = true;
+        rulerStartRef.current = { x, y };
+        setIsDrawing(true);
+        setRulerStart({ x, y });
         setRulerEnd({ x, y });
+      } else if (activeTool === ToolType.MIRROR) {
+        isDrawingRef.current = true;
+        setIsDrawing(true);
+        lastDrawCoord.current = { x, y };
+        const newGrid = cloneGrid(gridRef.current);
+        let changed = false;
+        const symPoints = getSymmetricPointsLive(x, y);
+        for (const pt of symPoints) {
+          if (applyPaintLive(pt.x, pt.y, newGrid)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          gridRef.current = newGrid;
+          setGrid(newGrid);
+        }
+      } else {
+        isDrawingRef.current = true;
+        setIsDrawing(true);
+        lastDrawCoord.current = { x, y };
+        const newGrid = cloneGrid(gridRef.current);
+        if (applyPaintLive(x, y, newGrid)) {
+          gridRef.current = newGrid;
+          setGrid(newGrid);
+        }
       }
     }
   };
@@ -660,7 +1088,9 @@ export const Canvas: React.FC<CanvasProps> = ({
       const delta = -e.deltaY * sensitivity;
       setTransform(prev => {
         const newScale = Math.min(Math.max(0.1, prev.scale + delta), 20);
-        return { ...prev, scale: newScale };
+        const next = { ...prev, scale: newScale };
+        transformRef.current = next;
+        return next;
       });
     };
 
@@ -670,68 +1100,213 @@ export const Canvas: React.FC<CanvasProps> = ({
     };
   }, []);
 
+  // Auto-pan camera loop when actively drawing and dragging near/beyond viewport edges
+  useEffect(() => {
+    if (!isDrawing || isPanning || isDraggingAxis) {
+      if (autoPanRafRef.current !== null) {
+        cancelAnimationFrame(autoPanRafRef.current);
+        autoPanRafRef.current = null;
+      }
+      setIsAutoPanning(false);
+      return;
+    }
+
+    const EDGE_MARGIN = 44;
+    const VIEWPORT_STOP_PADDING = 40;
+    const MAX_SPEED = 18;
+
+    const computeEdgeSpeed = (overshoot: number) => {
+      if (overshoot <= 0) return 0;
+      const normalized = Math.min(1, overshoot / 110);
+      return Math.max(1.5, normalized * MAX_SPEED);
+    };
+
+    const tick = () => {
+      if (!isDrawingRef.current || isPanningRef.current || isDraggingAxisRef.current) {
+        autoPanRafRef.current = null;
+        setIsAutoPanning(false);
+        return;
+      }
+
+      const pointer = lastPointerRef.current;
+      const container = containerRef.current;
+      const canvas = canvasRef.current;
+
+      if (pointer && container && canvas) {
+        const cRect = container.getBoundingClientRect();
+        const cvRect = canvas.getBoundingClientRect();
+
+        let dx = 0; // transform delta X (negative moves canvas left -> reveals right side)
+        let dy = 0; // transform delta Y (negative moves canvas up -> reveals bottom side)
+
+        const rightOvershoot = pointer.clientX - (cRect.right - EDGE_MARGIN);
+        const leftOvershoot = (cRect.left + EDGE_MARGIN) - pointer.clientX;
+        const bottomOvershoot = pointer.clientY - (cRect.bottom - EDGE_MARGIN);
+        const topOvershoot = (cRect.top + EDGE_MARGIN) - pointer.clientY;
+
+        // Only auto-pan in a direction if that edge of the canvas actually extends past the viewport
+        if (rightOvershoot > 0 && cvRect.right > cRect.right - VIEWPORT_STOP_PADDING) {
+          const maxPan = cvRect.right - (cRect.right - VIEWPORT_STOP_PADDING);
+          dx = -Math.min(computeEdgeSpeed(rightOvershoot), maxPan);
+        } else if (leftOvershoot > 0 && cvRect.left < cRect.left + VIEWPORT_STOP_PADDING) {
+          const maxPan = (cRect.left + VIEWPORT_STOP_PADDING) - cvRect.left;
+          dx = Math.min(computeEdgeSpeed(leftOvershoot), maxPan);
+        }
+
+        if (bottomOvershoot > 0 && cvRect.bottom > cRect.bottom - VIEWPORT_STOP_PADDING) {
+          const maxPan = cvRect.bottom - (cRect.bottom - VIEWPORT_STOP_PADDING);
+          dy = -Math.min(computeEdgeSpeed(bottomOvershoot), maxPan);
+        } else if (topOvershoot > 0 && cvRect.top < cRect.top + VIEWPORT_STOP_PADDING) {
+          const maxPan = (cRect.top + VIEWPORT_STOP_PADDING) - cvRect.top;
+          dy = Math.min(computeEdgeSpeed(topOvershoot), maxPan);
+        }
+
+        if (Math.abs(dx) > 0.05 || Math.abs(dy) > 0.05) {
+          setIsAutoPanning(true);
+          const nextTransform = {
+            ...transformRef.current,
+            x: transformRef.current.x + dx,
+            y: transformRef.current.y + dy,
+          };
+          transformRef.current = nextTransform;
+          setTransform(nextTransform);
+
+          // Immediately paint / update preview using the shifted canvas position
+          const clamped = getClampedGridCoordsFromClient(pointer.clientX, pointer.clientY, dx, dy);
+          if (clamped) {
+            applyDrawMoveRef.current(clamped.x, clamped.y);
+          }
+        } else {
+          setIsAutoPanning(false);
+        }
+      }
+
+      autoPanRafRef.current = requestAnimationFrame(tick);
+    };
+
+    autoPanRafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (autoPanRafRef.current !== null) {
+        cancelAnimationFrame(autoPanRafRef.current);
+        autoPanRafRef.current = null;
+      }
+      setIsAutoPanning(false);
+    };
+  }, [isDrawing, isPanning, isDraggingAxis]);
+
+  // Global window pointer listeners (supports dragging outside canvas & middle-mouse pan during drawing)
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
-      if (isDraggingAxis) {
+      lastPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
+
+      if (isDraggingAxisRef.current) {
         const canvas = canvasRef.current;
         if (canvas) {
           const rect = canvas.getBoundingClientRect();
-          if (isDraggingAxis === 'x') {
+          if (isDraggingAxisRef.current === 'x') {
             const scaleX = canvas.width / rect.width;
             const rawX = (e.clientX - rect.left) * scaleX;
-            const clampedX = Math.max(0.5, Math.min(width - 0.5, Math.round(rawX * 2) / 2));
+            const clampedX = Math.max(0.5, Math.min(widthRef.current - 0.5, Math.round(rawX * 2) / 2));
             setSymmetryAxisX(clampedX);
-          } else if (isDraggingAxis === 'y') {
+          } else if (isDraggingAxisRef.current === 'y') {
             const scaleY = canvas.height / rect.height;
             const rawY = (e.clientY - rect.top) * scaleY;
-            const clampedY = Math.max(0.5, Math.min(height - 0.5, Math.round(rawY * 2) / 2));
+            const clampedY = Math.max(0.5, Math.min(heightRef.current - 0.5, Math.round(rawY * 2) / 2));
             setSymmetryAxisY(clampedY);
           }
         }
         return;
       }
 
-      if (isPanning) {
+      if (isPanningRef.current) {
         e.preventDefault();
         const dx = e.clientX - panStart.current.x;
         const dy = e.clientY - panStart.current.y;
-        setTransform(prev => ({
-          ...prev,
-          x: prev.x + dx,
-          y: prev.y + dy
-        }));
         panStart.current = { x: e.clientX, y: e.clientY };
+
+        const nextTransform = {
+          ...transformRef.current,
+          x: transformRef.current.x + dx,
+          y: transformRef.current.y + dy,
+        };
+        transformRef.current = nextTransform;
+        setTransform(nextTransform);
+
+        // Keep Line/Gradient/Ruler preview anchored smoothly to the cursor while panning mid-draw
+        if (isDrawingRef.current) {
+          const tool = activeToolRef.current;
+          if (tool === ToolType.LINE || tool === ToolType.GRADIENT || tool === ToolType.RULER) {
+            const clamped = getClampedGridCoordsFromClient(e.clientX, e.clientY, dx, dy);
+            if (clamped) {
+              hoverCoordRef.current = clamped;
+              setHoverCoord(clamped);
+              if (tool === ToolType.RULER && rulerStartRef.current) {
+                setRulerEnd(clamped);
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (isDrawingRef.current) {
+        const clamped = getClampedGridCoordsFromClient(e.clientX, e.clientY);
+        if (clamped) {
+          applyDrawMoveRef.current(clamped.x, clamped.y);
+        }
       }
     };
 
-    const handleMouseUp = () => {
-      if (isDraggingAxis) {
-        setIsDraggingAxis(null);
-      }
-      if (isDrawing) {
-        if (activeTool === ToolType.GRADIENT && gradientStart && hoverCoord && gradientMask) {
-          applyGradient(gradientStart, hoverCoord, gradientMask);
-        } else if (activeTool === ToolType.LINE && lineStart && hoverCoord) {
-          const points = getLinePixels(lineStart.x, lineStart.y, hoverCoord.x, hoverCoord.y, brushSize);
-          const newGrid = cloneGrid(grid);
-          let changed = false;
-          for (const pt of points) {
-            if (newGrid[pt.y][pt.x] !== activeColor) {
-              newGrid[pt.y][pt.x] = activeColor;
-              changed = true;
+    const handleMouseUp = (e: MouseEvent) => {
+      // Middle mouse released: stop panning ONLY; keep active drawing/line/gradient/ruler intact!
+      if (e.button === 1) {
+        if (panModeRef.current === 'middle') {
+          panModeRef.current = null;
+          isPanningRef.current = false;
+          setIsPanning(false);
+
+          const leftStillHeld = (e.buttons & 1) === 1;
+          if (isDrawingRef.current && leftStillHeld) {
+            // Reset lastDrawCoord so resuming freehand drawing won't shoot a teleport line across the canvas
+            const tool = activeToolRef.current;
+            if (tool === ToolType.PEN || tool === ToolType.ERASER || tool === ToolType.MIRROR) {
+              lastDrawCoord.current = null;
             }
+            const clamped = getClampedGridCoordsFromClient(e.clientX, e.clientY);
+            if (clamped) {
+              hoverCoordRef.current = clamped;
+              setHoverCoord(clamped);
+              if (tool === ToolType.RULER && rulerStartRef.current) {
+                setRulerEnd(clamped);
+              }
+            }
+          } else if (isDrawingRef.current && !leftStillHeld) {
+            const endCoord = getClampedGridCoordsFromClient(e.clientX, e.clientY) ?? hoverCoordRef.current;
+            commitActiveToolRef.current(endCoord);
           }
-          if (changed) setGrid(newGrid);
-        } else if (activeTool === ToolType.RULER && rulerStart && hoverCoord) {
-          setRulerEnd(hoverCoord);
+        }
+        return;
+      }
+
+      // Left mouse released
+      if (e.button === 0) {
+        if (isDraggingAxisRef.current) {
+          isDraggingAxisRef.current = null;
+          setIsDraggingAxis(null);
+        }
+
+        if (panModeRef.current === 'space') {
+          panModeRef.current = null;
+          isPanningRef.current = false;
+          setIsPanning(false);
+          return;
+        }
+
+        if (isDrawingRef.current) {
+          const endCoord = getClampedGridCoordsFromClient(e.clientX, e.clientY) ?? hoverCoordRef.current;
+          commitActiveToolRef.current(endCoord);
         }
       }
-      setGradientStart(null);
-      setGradientMask(null);
-      setLineStart(null);
-      setIsDrawing(false);
-      setIsPanning(false);
-      lastDrawCoord.current = null;
     };
 
     window.addEventListener('mousemove', handleMouseMove);
@@ -740,15 +1315,39 @@ export const Canvas: React.FC<CanvasProps> = ({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [isPanning, isDrawing, isDraggingAxis, activeTool, gradientStart, lineStart, rulerStart, hoverCoord, grid, activeColor, gradientMask, gradientColors, brushSize, width, height]);
+  }, []);
 
-  // Active line preview pixels (for Line Tool)
+  // Effective shape end point (handles Shift-constrain for square/circle)
+  const effectiveShapeEnd = useMemo(() => {
+    if (activeTool === ToolType.LINE && isDrawing && lineStart && hoverCoord) {
+      return resolveShapeEnd(lineStart, hoverCoord, lineShape, isShiftPressed);
+    }
+    return null;
+  }, [activeTool, isDrawing, lineStart, hoverCoord, lineShape, isShiftPressed]);
+
+  // Active shape preview pixels (for Line, Square/Rect, Circle/Ellipse)
   const linePreviewPoints = useMemo(() => {
     if (activeTool === ToolType.LINE && isDrawing && lineStart && hoverCoord) {
-      return getLinePixels(lineStart.x, lineStart.y, hoverCoord.x, hoverCoord.y, brushSize);
+      return getShapePixels(lineStart, hoverCoord, lineShape, brushSize, isShiftPressed);
     }
     return [];
-  }, [activeTool, isDrawing, lineStart, hoverCoord, brushSize, width, height]);
+  }, [activeTool, lineShape, isDrawing, lineStart, hoverCoord, brushSize, isShiftPressed, width, height]);
+
+  // Draw shape preview pixels directly on a pixelated overlay canvas (60fps even on huge canvases)
+  useEffect(() => {
+    const previewCanvas = shapePreviewCanvasRef.current;
+    if (!previewCanvas) return;
+    const ctx = previewCanvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, width, height);
+    if (activeTool !== ToolType.LINE || !isDrawing || linePreviewPoints.length === 0) return;
+
+    ctx.fillStyle = activeColor;
+    for (const pt of linePreviewPoints) {
+      ctx.fillRect(pt.x, pt.y, 1, 1);
+    }
+  }, [activeTool, isDrawing, linePreviewPoints, activeColor, width, height]);
 
   // Measurements calculation for Ruler Tool (displayed whenever ruler points are set)
   const rulerMetrics = useMemo(() => {
@@ -801,15 +1400,20 @@ export const Canvas: React.FC<CanvasProps> = ({
       className={`relative w-full h-full min-h-0 min-w-0 flex items-center justify-center p-2 bg-slate-900/90 shadow-2xl rounded-2xl select-none overflow-hidden ring-1 ring-white/10 ${isSpacePressed || isPanning ? 'cursor-grab active:cursor-grabbing' : 'canvas-cursor'}`}
       style={{ touchAction: 'none' }} 
       onMouseDown={(e) => {
-        if (e.button === 1 || (e.button === 0 && isSpacePressed)) {
+        if (e.button === 1) {
+          startPan('middle', e);
+        } else if (e.button === 0 && isSpacePressedRef.current) {
+          startPan('space', e);
+        }
+      }}
+      onAuxClick={(e) => {
+        if (e.button === 1) {
           e.preventDefault();
-          setIsPanning(true);
-          panStart.current = { x: e.clientX, y: e.clientY };
         }
       }}
     >
       <div 
-        className="w-full h-full flex items-center justify-center origin-center transition-transform duration-75 ease-out will-change-transform pointer-events-none"
+        className={`w-full h-full flex items-center justify-center origin-center will-change-transform pointer-events-none ${isPanning || isAutoPanning ? '' : 'transition-transform duration-75 ease-out'}`}
         style={{ 
           transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`
         }}
@@ -851,21 +1455,37 @@ export const Canvas: React.FC<CanvasProps> = ({
             style={{
               imageRendering: 'pixelated',
             }}
-            onMouseLeave={() => setHoverCoord(null)}
+            onMouseLeave={() => {
+              if (!isDrawingRef.current) {
+                hoverCoordRef.current = null;
+                setHoverCoord(null);
+              }
+            }}
             onMouseDown={(e) => {
               e.stopPropagation();
+              if (e.button === 1) {
+                startPan('middle', e);
+                return;
+              }
+              if (e.button === 0 && isSpacePressedRef.current) {
+                startPan('space', e);
+                return;
+              }
               const coords = getGridCoords(e);
               if (coords) {
                 handleMouseDown(coords.x, coords.y, e);
               }
             }}
             onMouseMove={(e) => {
+              if (isDrawingRef.current || isPanningRef.current) return;
               const coords = getGridCoords(e);
               if (coords) {
                 if (!hoverCoord || hoverCoord.x !== coords.x || hoverCoord.y !== coords.y) {
-                  handleMouseEnter(coords.x, coords.y);
+                  hoverCoordRef.current = coords;
+                  setHoverCoord(coords);
                 }
               } else {
+                hoverCoordRef.current = null;
                 setHoverCoord(null);
               }
             }}
@@ -935,37 +1555,43 @@ export const Canvas: React.FC<CanvasProps> = ({
                 />
               )}
 
-              {/* Line Drag Pixels Preview */}
-              {isDrawing && linePreviewPoints.length > 0 && (
-                <div className="absolute inset-0 pointer-events-none z-30">
-                  {linePreviewPoints.map((pt) => (
-                    <div 
-                      key={`${pt.x}-${pt.y}`}
-                      className="absolute border border-white/40 shadow-sm transition-opacity"
-                      style={{
-                        left: `${pt.x * (100 / width)}%`,
-                        top: `${pt.y * (100 / height)}%`,
-                        width: `${100 / width}%`,
-                        height: `${100 / height}%`,
-                        backgroundColor: activeColor,
-                      }}
+              {/* Shape Drag Pixels Preview (Line, Square/Rectangle, Circle/Ellipse) */}
+              <canvas
+                ref={shapePreviewCanvasRef}
+                width={width}
+                height={height}
+                className={`absolute inset-0 w-full h-full pointer-events-none z-30 transition-opacity ${
+                  isDrawing && linePreviewPoints.length > 0 ? 'opacity-100' : 'opacity-0'
+                }`}
+                style={{ imageRendering: 'pixelated' }}
+              />
+
+              {/* Subtle vector guide (line or bounding box for square/circle) */}
+              {isDrawing && lineStart && effectiveShapeEnd && (
+                <svg className="absolute inset-0 w-full h-full pointer-events-none z-40" style={{ overflow: 'visible' }}>
+                  {lineShape === 'line' ? (
+                    <line
+                      x1={`${(lineStart.x + 0.5) * (100 / width)}%`}
+                      y1={`${(lineStart.y + 0.5) * (100 / height)}%`}
+                      x2={`${(effectiveShapeEnd.x + 0.5) * (100 / width)}%`}
+                      y2={`${(effectiveShapeEnd.y + 0.5) * (100 / height)}%`}
+                      stroke="rgba(255,255,255,0.75)"
+                      strokeWidth="1.5"
+                      strokeDasharray="3 3"
                     />
-                  ))}
-                  {/* Subtle vector guide line */}
-                  {lineStart && hoverCoord && (
-                    <svg className="absolute inset-0 w-full h-full pointer-events-none z-40" style={{ overflow: 'visible' }}>
-                      <line 
-                        x1={`${(lineStart.x + 0.5) * (100 / width)}%`} 
-                        y1={`${(lineStart.y + 0.5) * (100 / height)}%`} 
-                        x2={`${(hoverCoord.x + 0.5) * (100 / width)}%`} 
-                        y2={`${(hoverCoord.y + 0.5) * (100 / height)}%`} 
-                        stroke="rgba(255,255,255,0.7)" 
-                        strokeWidth="1.5" 
-                        strokeDasharray="3 3"
-                      />
-                    </svg>
+                  ) : (
+                    <rect
+                      x={`${Math.min(lineStart.x, effectiveShapeEnd.x) * (100 / width)}%`}
+                      y={`${Math.min(lineStart.y, effectiveShapeEnd.y) * (100 / height)}%`}
+                      width={`${(Math.abs(effectiveShapeEnd.x - lineStart.x) + 1) * (100 / width)}%`}
+                      height={`${(Math.abs(effectiveShapeEnd.y - lineStart.y) + 1) * (100 / height)}%`}
+                      fill="rgba(99,102,241,0.06)"
+                      stroke="rgba(165,180,252,0.8)"
+                      strokeWidth="1.25"
+                      strokeDasharray="3 3"
+                    />
                   )}
-                </div>
+                </svg>
               )}
             </>
           )}

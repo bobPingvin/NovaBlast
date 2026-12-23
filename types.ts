@@ -9,6 +9,8 @@ export enum ToolType {
   MIRROR = 'MIRROR'
 }
 
+export type LineShapeType = 'line' | 'square' | 'circle';
+
 export type SymmetryAxisType = 'vertical' | 'horizontal' | 'dual';
 
 export type ProjectType = 'static' | 'animated';

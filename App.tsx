@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef, Component, ErrorInfo, 
 import { Toaster, toast } from 'sonner';
 import { motion, AnimatePresence } from 'motion/react';
 import { Download, Undo2, Redo2, Trash2, Grid3X3, LogOut, Sparkles, TriangleAlert, Cloud, Save, FolderOpen, User as UserIcon, LogIn, Loader2, Edit2, WifiOff, CloudOff, X, Check, AlertCircle, Settings, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Film, Compass } from 'lucide-react';
-import { Tools } from './components/Tools';
+import { Tools, useFloatingTooltip } from './components/Tools';
 import { Palette } from './components/Palette';
 import { Canvas } from './components/Canvas';
 import { FramesTimeline } from './components/FramesTimeline';
@@ -19,11 +19,23 @@ import { SimpleNovaLogo } from './components/SimpleNovaLogo';
 import { SteamIcon } from './components/SteamIcon';
 import { GithubIcon } from './components/GithubIcon';
 import { XIcon } from './components/XIcon';
-import { ToolType, GridState, HistoryState, Project, HotkeyConfig, ProjectType, ExtendedUser } from './types';
+import { ToolType, LineShapeType, GridState, HistoryState, Project, HotkeyConfig, ProjectType, ExtendedUser } from './types';
 import { INITIAL_COLOR, DEFAULT_HOTKEYS } from './constants';
 import { Language, getTranslation } from './src/l10n';
 import { auth, db, googleProvider, githubProvider, twitterProvider, signInWithPopup, signInWithCustomToken, signOut, onAuthStateChanged, User, collection, doc, setDoc, getDocs, updateDoc, deleteDoc, query, where, orderBy, Timestamp, handleFirestoreError, OperationType, getDoc, signInWithEmailAndPassword, createUserWithEmailAndPassword, updateProfile } from './src/lib/firebase';
 import { signInWithCredential, GoogleAuthProvider } from 'firebase/auth';
+import {
+  isDesktopApp,
+  isTauriDesktop,
+  resolveApiUrl,
+  getDesktopAuthLoopbackPort,
+  desktopGoogleLogin,
+  desktopSteamLogin,
+  desktopOpenExternal,
+  desktopSetDiscordActivity,
+  desktopListenGoogleAuth,
+  desktopListenSocialAuth,
+} from './src/lib/desktop';
 
 interface SteamSessionUser {
   uid: string;
@@ -108,7 +120,53 @@ const createGrid = (width: number, height: number, bgColor: string | null): Grid
   return Array(height).fill(null).map(() => Array(width).fill(bgColor));
 };
 
+const getTimestampMs = (value: any): number => {
+  if (!value) return 0;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? 0 : value.getTime();
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  if (typeof value.toMillis === 'function') {
+    try {
+      const ms = value.toMillis();
+      return typeof ms === 'number' && Number.isFinite(ms) ? ms : 0;
+    } catch {
+      // fall through
+    }
+  }
+  if (typeof value.toDate === 'function') {
+    try {
+      const d = value.toDate();
+      return d instanceof Date && !Number.isNaN(d.getTime()) ? d.getTime() : 0;
+    } catch {
+      // fall through
+    }
+  }
+  if (typeof value.seconds === 'number') {
+    return value.seconds * 1000 + Math.floor((value.nanoseconds || 0) / 1e6);
+  }
+  if (typeof value._seconds === 'number') {
+    return value._seconds * 1000 + Math.floor((value._nanoseconds || 0) / 1e6);
+  }
+  return 0;
+};
+
+const formatProjectDate = (value: any, locale: string = 'ru-RU'): string => {
+  const ms = getTimestampMs(value);
+  if (!ms) return '—';
+  return new Date(ms).toLocaleString(locale, {
+    day: '2-digit',
+    month: '2-digit',
+    year: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+};
+
 const App: React.FC = () => {
+  const { showTooltip: showRailTooltip, hideTooltip: hideRailTooltip, tooltipNode: railTooltipNode } = useFloatingTooltip();
   const [user, setUser] = useState<User | null>(null);
   const [steamSessionUser, setSteamSessionUser] = useState<SteamSessionUser | null>(null);
   const [githubSessionUser, setGithubSessionUser] = useState<GitHubSessionUser | null>(null);
@@ -143,10 +201,10 @@ const App: React.FC = () => {
   const [isCommunityGalleryOpen, setIsCommunityGalleryOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authModalProvider, setAuthModalProvider] = useState<'steam' | null>(null);
-  const isElectronDesktop = typeof window !== 'undefined' && Boolean(window.electron);
+  const isElectronDesktop = typeof window !== 'undefined' && isDesktopApp();
   const [surfaceMode, setSurfaceMode] = useState<'landing' | 'app'>(() => {
     if (typeof window === 'undefined') return 'app';
-    if (Boolean(window.electron)) return 'app';
+    if (isDesktopApp()) return 'app';
     const path = window.location.pathname;
     const params = new URLSearchParams(window.location.search);
     if (path === '/app' || path.startsWith('/app/') || params.get('mode') === 'app' || params.get('app') === '1') {
@@ -206,6 +264,7 @@ const App: React.FC = () => {
   };
   
   const [activeTool, setActiveTool] = useState<ToolType>(ToolType.PEN);
+  const [lineShape, setLineShape] = useState<LineShapeType>('line');
   const [activeColor, setActiveColor] = useState<string>(INITIAL_COLOR);
   const [customColors, setCustomColors] = useState<string[]>([]);
   const [brushSize, setBrushSize] = useState<number>(1);
@@ -276,29 +335,28 @@ const App: React.FC = () => {
     return () => cancelAnimationFrame(animFrameId);
   }, [isPlaying, frames, fps]);
 
-  // Discord Rich Presence effect
+  // Discord Rich Presence effect (Tauri Rust IPC or Electron)
   useEffect(() => {
-    if (window.electron?.setDiscordActivity) {
-      if (!projectStarted) {
-        window.electron.setDiscordActivity({
-          details: 'В главном меню',
-          state: activeUser ? `Выбирает проект (${activeUser.displayName})` : 'Выбирает проект',
-          largeImageKey: 'icon'
-        });
-      } else {
-        const toolName = 
-          activeTool === ToolType.PEN ? 'Кисть' :
-          activeTool === ToolType.ERASER ? 'Ластик' :
-          activeTool === ToolType.FILL ? 'Заливка' :
-          activeTool === ToolType.PICKER ? 'Пипетка' :
-          activeTool === ToolType.GRADIENT ? 'Градиент' : 'Рисует';
-          
-        window.electron.setDiscordActivity({
-          details: `Рисует: ${currentProjectName}`,
-          state: `Инструмент: ${toolName}`,
-          largeImageKey: 'icon'
-        });
-      }
+    if (!isDesktopApp()) return;
+    if (!projectStarted) {
+      desktopSetDiscordActivity({
+        details: 'В главном меню',
+        state: activeUser ? `Выбирает проект (${activeUser.displayName})` : 'Выбирает проект',
+        largeImageKey: 'icon'
+      });
+    } else {
+      const toolName =
+        activeTool === ToolType.PEN ? 'Кисть' :
+        activeTool === ToolType.ERASER ? 'Ластик' :
+        activeTool === ToolType.FILL ? 'Заливка' :
+        activeTool === ToolType.PICKER ? 'Пипетка' :
+        activeTool === ToolType.GRADIENT ? 'Градиент' : 'Рисует';
+
+      desktopSetDiscordActivity({
+        details: `Рисует: ${currentProjectName}`,
+        state: `Инструмент: ${toolName}`,
+        largeImageKey: 'icon'
+      });
     }
   }, [projectStarted, currentProjectName, activeTool, activeUser]);
 
@@ -419,27 +477,38 @@ const App: React.FC = () => {
     return () => unsubscribe();
   }, []);
 
-  // Listen for Electron auth callback
+  // Listen for Desktop (Tauri Rust or Electron) Google auth callback
   useEffect(() => {
+    const handleGoogleCallback = async (authData: any) => {
+      setIsLoggingIn(true);
+      try {
+        const credential = GoogleAuthProvider.credential(authData.idToken, authData.accessToken || undefined);
+        await signInWithCredential(auth, credential);
+        toast.success('Успешный вход через браузер!', {
+          description: 'Вы вошли в систему под своей учетной записью.'
+        });
+      } catch (err: any) {
+        console.error("Failed to sign in with received credential:", err);
+        toast.error('Ошибка входа через браузер', {
+          description: err.message || 'Не удалось завершить авторизацию'
+        });
+      } finally {
+        setIsLoggingIn(false);
+      }
+    };
+
     if (window.electron?.onAuthReceived) {
-      window.electron.onAuthReceived(async (authData: any) => {
-        setIsLoggingIn(true);
-        try {
-          const credential = GoogleAuthProvider.credential(authData.idToken, authData.accessToken || undefined);
-          await signInWithCredential(auth, credential);
-          toast.success('Успешный вход через браузер!', {
-            description: 'Вы вошли в систему под своей учетной записью.'
-          });
-        } catch (err: any) {
-          console.error("Failed to sign in with received credential:", err);
-          toast.error('Ошибка входа через браузер', {
-            description: err.message || 'Не удалось завершить авторизацию'
-          });
-        } finally {
-          setIsLoggingIn(false);
-        }
-      });
+      window.electron.onAuthReceived(handleGoogleCallback);
     }
+
+    let unlisten: (() => void) | null = null;
+    desktopListenGoogleAuth(handleGoogleCallback).then((fn) => {
+      unlisten = fn;
+    }).catch(() => {});
+
+    return () => {
+      if (unlisten) unlisten();
+    };
   }, []);
 
   const handleLogin = async () => {
@@ -447,10 +516,10 @@ const App: React.FC = () => {
     setIsLoggingIn(true);
   
     try {
-      if (window.electron) {
-        // Electron mode - trigger external web browser Google login
-        if (window.electron.googleLogin) {
-          await window.electron.googleLogin();
+      if (isDesktopApp()) {
+        // Desktop mode (Tauri Rust or Electron) - trigger external system browser Google login
+        const started = await desktopGoogleLogin();
+        if (started) {
           toast.info(language === 'en' ? 'Signing in via external browser...' : 'Вход через внешний браузер...', {
             description: language === 'en'
               ? 'A tab opened in your default browser. Complete authorization there.'
@@ -878,7 +947,7 @@ const App: React.FC = () => {
         try {
           const headers: Record<string, string> = {};
           if (savedSteamToken) headers.Authorization = `Bearer ${savedSteamToken}`;
-          const resp = await fetch('/api/auth/steam/session', {
+          const resp = await fetch(resolveApiUrl('/api/auth/steam/session'), {
             credentials: 'include',
             headers,
             cache: 'no-store',
@@ -903,7 +972,7 @@ const App: React.FC = () => {
         try {
           const headers: Record<string, string> = {};
           if (savedXToken) headers.Authorization = `Bearer ${savedXToken}`;
-          const resp = await fetch('/api/auth/x/session', {
+          const resp = await fetch(resolveApiUrl('/api/auth/x/session'), {
             credentials: 'include',
             headers,
             cache: 'no-store',
@@ -928,7 +997,7 @@ const App: React.FC = () => {
         try {
           const headers: Record<string, string> = {};
           if (savedGithubToken) headers.Authorization = `Bearer ${savedGithubToken}`;
-          const resp = await fetch('/api/auth/github/session', {
+          const resp = await fetch(resolveApiUrl('/api/auth/github/session'), {
             credentials: 'include',
             headers,
             cache: 'no-store',
@@ -1089,11 +1158,17 @@ const App: React.FC = () => {
       }
     } catch {}
 
+    let unlistenTauriSocial: (() => void) | null = null;
+    desktopListenSocialAuth(processAuthPayload).then((fn) => {
+      unlistenTauriSocial = fn;
+    }).catch(() => {});
+
     window.addEventListener('message', handlePopupMessage);
     window.addEventListener('storage', handleStorageBridge);
     return () => {
       window.removeEventListener('message', handlePopupMessage);
       window.removeEventListener('storage', handleStorageBridge);
+      if (unlistenTauriSocial) unlistenTauriSocial();
       try {
         bcSteam?.close();
         bcGithub?.close();
@@ -1125,6 +1200,30 @@ const App: React.FC = () => {
         : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 
     activeSteamLoginIdRef.current = loginId;
+
+    // In Tauri Rust desktop mode, run Steam OpenID 2.0 via the real system browser + local loopback server
+    if (isTauriDesktop()) {
+      desktopSteamLogin(loginId)
+        .then(() => {
+          toast.info(
+            language === 'en' ? 'Waiting for Steam authorization...' : 'Ожидание входа через Steam...',
+            {
+              id: 'steam-login-pending',
+              duration: 15000,
+              description:
+                language === 'en'
+                  ? 'Sign in via your browser tab — NovaBlast will connect automatically.'
+                  : 'Подтвердите вход в открывшейся вкладке браузера — NovaBlast подключит аккаунт автоматически.',
+            }
+          );
+        })
+        .catch((err) => {
+          console.error('[Tauri Steam Auth] Failed to launch browser:', err);
+          setIsSteamLoggingIn(false);
+          toast.error(language === 'en' ? 'Could not open Steam login' : 'Не удалось открыть вход Steam');
+        });
+      return;
+    }
 
     const baseUrl = window.location.origin;
     const callbackUrl = `${baseUrl}/auth/steam/callback/${loginId}`;
@@ -1182,7 +1281,7 @@ const App: React.FC = () => {
     }
 
     // Register loginId on backend asynchronously (non-blocking)
-    fetch(`/api/auth/steam/url?origin=${encodeURIComponent(baseUrl)}&loginId=${encodeURIComponent(loginId)}`, {
+    fetch(resolveApiUrl(`/api/auth/steam/url?origin=${encodeURIComponent(baseUrl)}&loginId=${encodeURIComponent(loginId)}`), {
       cache: 'no-store',
     }).catch(() => {});
 
@@ -1224,7 +1323,7 @@ const App: React.FC = () => {
           }
         } catch {}
 
-        const resp = await fetch(`/api/auth/steam/poll/${encodeURIComponent(loginId)}`, {
+        const resp = await fetch(resolveApiUrl(`/api/auth/steam/poll/${encodeURIComponent(loginId)}`), {
           cache: 'no-store',
           credentials: 'include',
         });
@@ -1255,7 +1354,7 @@ const App: React.FC = () => {
     }, 1200);
 
     // 4. Provide clear status & clickable fallback link in case browser blocked popups globally
-    if (!authWindow && !window.electron) {
+    if (!authWindow && !isDesktopApp()) {
       toast.info(
         language === 'en' ? 'Open Steam Sign-In' : 'Откройте страницу входа Steam',
         {
@@ -1299,7 +1398,7 @@ const App: React.FC = () => {
   const handleSteamChallengeVerify = async (steamId: string, challengeCode: string, challengeToken?: string): Promise<boolean> => {
     try {
       setIsSteamLoggingIn(true);
-      const resp = await fetch('/api/auth/steam/verify-challenge', {
+      const resp = await fetch(resolveApiUrl('/api/auth/steam/verify-challenge'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ steamId, challengeCode, challengeToken }),
@@ -1327,7 +1426,7 @@ const App: React.FC = () => {
   const handleSteamManualCallback = async (url: string): Promise<boolean> => {
     try {
       setIsSteamLoggingIn(true);
-      const resp = await fetch('/api/auth/steam/manual-callback', {
+      const resp = await fetch(resolveApiUrl('/api/auth/steam/manual-callback'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
@@ -1387,9 +1486,12 @@ const App: React.FC = () => {
     const baseUrl = window.location.origin;
 
     try {
-      const urlResp = await fetch(`/api/auth/github/url?origin=${encodeURIComponent(baseUrl)}&loginId=${encodeURIComponent(loginId)}`, {
-        cache: 'no-store',
-      });
+      const desktopPort = await getDesktopAuthLoopbackPort();
+      const desktopParam = desktopPort ? `&desktopPort=${encodeURIComponent(String(desktopPort))}` : '';
+      const urlResp = await fetch(
+        resolveApiUrl(`/api/auth/github/url?origin=${encodeURIComponent(baseUrl)}&loginId=${encodeURIComponent(loginId)}${desktopParam}`),
+        { cache: 'no-store' }
+      );
       const urlData = await urlResp.json();
 
       if (!urlData?.configured || !urlData?.url) {
@@ -1429,6 +1531,22 @@ const App: React.FC = () => {
           );
           return;
         }
+      }
+
+      if (isTauriDesktop()) {
+        await desktopOpenExternal(urlData.url);
+        toast.info(
+          language === 'en' ? 'Waiting for GitHub authorization...' : 'Ожидание входа в браузере (GitHub)...',
+          {
+            id: 'github-login-pending',
+            duration: 15000,
+            description:
+              language === 'en'
+                ? 'Choose your GitHub account in the browser tab that opened.'
+                : 'Выберите аккаунт GitHub в открывшейся вкладке браузера.',
+          }
+        );
+        return;
       }
 
       const authWindow = window.open(
@@ -1505,7 +1623,7 @@ const App: React.FC = () => {
             }
           } catch {}
 
-          const resp = await fetch(`/api/auth/github/poll/${encodeURIComponent(loginId)}`, {
+          const resp = await fetch(resolveApiUrl(`/api/auth/github/poll/${encodeURIComponent(loginId)}`), {
             cache: 'no-store',
             credentials: 'include',
           });
@@ -1574,9 +1692,12 @@ const App: React.FC = () => {
     const baseUrl = window.location.origin;
 
     try {
-      const urlResp = await fetch(`/api/auth/x/url?origin=${encodeURIComponent(baseUrl)}&loginId=${encodeURIComponent(loginId)}`, {
-        cache: 'no-store',
-      });
+      const desktopPort = await getDesktopAuthLoopbackPort();
+      const desktopParam = desktopPort ? `&desktopPort=${encodeURIComponent(String(desktopPort))}` : '';
+      const urlResp = await fetch(
+        resolveApiUrl(`/api/auth/x/url?origin=${encodeURIComponent(baseUrl)}&loginId=${encodeURIComponent(loginId)}${desktopParam}`),
+        { cache: 'no-store' }
+      );
       const urlData = await urlResp.json();
 
       if (!urlData?.configured || !urlData?.url) {
@@ -1616,6 +1737,22 @@ const App: React.FC = () => {
           );
           return;
         }
+      }
+
+      if (isTauriDesktop()) {
+        await desktopOpenExternal(urlData.url);
+        toast.info(
+          language === 'en' ? 'Waiting for X authorization...' : 'Ожидание входа в браузере (X)...',
+          {
+            id: 'x-login-pending',
+            duration: 15000,
+            description:
+              language === 'en'
+                ? 'Complete sign-in with X in the browser tab that opened.'
+                : 'Подтвердите вход через X в открывшейся вкладке браузера.',
+          }
+        );
+        return;
       }
 
       const authWindow = window.open(
@@ -1692,7 +1829,7 @@ const App: React.FC = () => {
             }
           } catch {}
 
-          const resp = await fetch(`/api/auth/x/poll/${encodeURIComponent(loginId)}`, {
+          const resp = await fetch(resolveApiUrl(`/api/auth/x/poll/${encodeURIComponent(loginId)}`), {
             cache: 'no-store',
             credentials: 'include',
           });
@@ -1797,7 +1934,7 @@ const App: React.FC = () => {
     } catch {}
 
     await Promise.allSettled([
-      fetch('/api/auth/steam/logout', {
+      fetch(resolveApiUrl('/api/auth/steam/logout'), {
         method: 'POST',
         credentials: 'include',
         keepalive: true,
@@ -1814,7 +1951,7 @@ const App: React.FC = () => {
         const storageKey = `novablast_projects_${socialSessionUser.uid}`;
         const raw = localStorage.getItem(storageKey);
         const list: Project[] = raw ? JSON.parse(raw) : [];
-        list.sort((a, b) => (b.updatedAt?.seconds || 0) - (a.updatedAt?.seconds || 0));
+        list.sort((a, b) => getTimestampMs(b.updatedAt) - getTimestampMs(a.updatedAt));
         setSavedProjects(list);
       } catch (err) {
         console.error('Failed to read local social projects:', err);
@@ -1851,11 +1988,7 @@ const App: React.FC = () => {
         projects.push({ id: docSnap.id, ...docSnap.data() } as Project);
       });
 
-      projects.sort((a, b) => {
-        const timeA = a.updatedAt?.toMillis ? a.updatedAt.toMillis() : (a.updatedAt?.seconds ? a.updatedAt.seconds * 1000 : 0);
-        const timeB = b.updatedAt?.toMillis ? b.updatedAt.toMillis() : (b.updatedAt?.seconds ? b.updatedAt.seconds * 1000 : 0);
-        return timeB - timeA;
-      });
+      projects.sort((a, b) => getTimestampMs(b.updatedAt) - getTimestampMs(a.updatedAt));
 
       setSavedProjects(projects);
     } catch (err) {
@@ -2080,7 +2213,7 @@ const App: React.FC = () => {
         const storageKey = `novablast_projects_${socialSessionUser.uid}`;
         const raw = localStorage.getItem(storageKey);
         const list: Project[] = raw ? JSON.parse(raw) : [];
-        list.sort((a, b) => (b.updatedAt?.seconds || 0) - (a.updatedAt?.seconds || 0));
+        list.sort((a, b) => getTimestampMs(b.updatedAt) - getTimestampMs(a.updatedAt));
         setSavedProjects(list);
       } catch (err) {
         console.error('Failed to read local social projects:', err);
@@ -2134,11 +2267,7 @@ const App: React.FC = () => {
       });
 
       // Sort client-side by updatedAt descending
-      projects.sort((a, b) => {
-        const timeA = a.updatedAt?.toMillis ? a.updatedAt.toMillis() : (a.updatedAt?.seconds ? a.updatedAt.seconds * 1000 : 0);
-        const timeB = b.updatedAt?.toMillis ? b.updatedAt.toMillis() : (b.updatedAt?.seconds ? b.updatedAt.seconds * 1000 : 0);
-        return timeB - timeA;
-      });
+      projects.sort((a, b) => getTimestampMs(b.updatedAt) - getTimestampMs(a.updatedAt));
 
       console.log("Loaded projects:", projects.length);
       setSavedProjects(projects);
@@ -2981,37 +3110,77 @@ const App: React.FC = () => {
         {/* Main Workspace - Full flex row with zero scrolling */}
         <main className="flex-1 min-h-0 w-full flex flex-row items-stretch justify-between gap-2.5 sm:gap-3.5 relative overflow-hidden">
           
-          {/* Left Column: Tools & Actions */}
-          <div className="flex-shrink-0 flex flex-col gap-2 justify-start items-center overflow-y-auto max-h-full py-0.5 scrollbar-none">
+          {/* Left Column: Tools & Actions (vertical-only scroll, portal tooltips never clip) */}
+          <div className="flex-shrink-0 w-[68px] flex flex-col gap-2 justify-start items-center tools-scroll max-h-full py-0.5 pr-[3px]">
             <Tools 
               activeTool={activeTool} 
               setTool={setActiveTool} 
+              lineShape={lineShape}
+              setLineShape={setLineShape}
               brushSize={brushSize} 
               setBrushSize={setBrushSize} 
               language={language}
             />
             
-            <div className="bg-slate-900/90 border border-white/10 p-1.5 rounded-2xl shadow-xl flex flex-col gap-1 items-center">
-              <Button variant="ghost" onClick={handleUndo} disabled={history.past.length === 0} title="Отменить (Ctrl+Z)" className="p-2 cursor-pointer">
-                <Undo2 size={18} />
+            <div className="w-full bg-slate-900/90 border border-white/10 p-[6px] rounded-2xl shadow-xl ring-1 ring-white/5 flex flex-col gap-1.5 items-center">
+              <Button
+                variant="ghost"
+                onClick={handleUndo}
+                disabled={history.past.length === 0}
+                onMouseEnter={(e) => showRailTooltip(e.currentTarget, language === 'en' ? 'Undo' : 'Отменить', 'Ctrl+Z')}
+                onMouseLeave={hideRailTooltip}
+                onMouseDown={hideRailTooltip}
+                aria-label="Отменить (Ctrl+Z)"
+                className="w-[48px] h-[42px] p-0 shrink-0 cursor-pointer flex items-center justify-center rounded-xl"
+              >
+                <Undo2 size={19} />
               </Button>
-              <Button variant="ghost" onClick={handleRedo} disabled={history.future.length === 0} title="Повторить (Ctrl+Shift+Z)" className="p-2 cursor-pointer">
-                <Redo2 size={18} />
+              <Button
+                variant="ghost"
+                onClick={handleRedo}
+                disabled={history.future.length === 0}
+                onMouseEnter={(e) => showRailTooltip(e.currentTarget, language === 'en' ? 'Redo' : 'Повторить', 'Ctrl+Shift+Z')}
+                onMouseLeave={hideRailTooltip}
+                onMouseDown={hideRailTooltip}
+                aria-label="Повторить (Ctrl+Shift+Z)"
+                className="w-[48px] h-[42px] p-0 shrink-0 cursor-pointer flex items-center justify-center rounded-xl"
+              >
+                <Redo2 size={19} />
               </Button>
               <div className="w-full h-[1px] bg-white/10 my-0.5" />
               <Button 
                 variant="ghost" 
                 onClick={() => setShowGrid(!showGrid)} 
-                className={`p-2 cursor-pointer ${!showGrid ? "text-fuchsia-400 bg-fuchsia-400/10" : "text-slate-400"}`}
-                title="Скрыть сетку (H)"
+                onMouseEnter={(e) =>
+                  showRailTooltip(
+                    e.currentTarget,
+                    showGrid
+                      ? (language === 'en' ? 'Hide grid' : 'Скрыть сетку')
+                      : (language === 'en' ? 'Show grid' : 'Показать сетку'),
+                    'H'
+                  )
+                }
+                onMouseLeave={hideRailTooltip}
+                onMouseDown={hideRailTooltip}
+                aria-label="Сетка (H)"
+                className={`w-[48px] h-[42px] p-0 shrink-0 cursor-pointer flex items-center justify-center rounded-xl ${!showGrid ? "text-fuchsia-400 bg-fuchsia-400/10" : "text-slate-400"}`}
               >
-                <Grid3X3 size={18} />
+                <Grid3X3 size={19} />
               </Button>
               <div className="w-full h-[1px] bg-white/10 my-0.5" />
-              <Button variant="ghost" onClick={handleClear} className="p-2 text-rose-400 hover:text-rose-200 hover:bg-rose-900/20 cursor-pointer" title="Очистить">
-                <Trash2 size={18} />
+              <Button
+                variant="ghost"
+                onClick={handleClear}
+                onMouseEnter={(e) => showRailTooltip(e.currentTarget, language === 'en' ? 'Clear canvas' : 'Очистить холст')}
+                onMouseLeave={hideRailTooltip}
+                onMouseDown={hideRailTooltip}
+                aria-label="Очистить"
+                className="w-[48px] h-[42px] p-0 shrink-0 text-rose-400 hover:text-rose-200 hover:bg-rose-900/20 cursor-pointer flex items-center justify-center rounded-xl"
+              >
+                <Trash2 size={19} />
               </Button>
             </div>
+            {railTooltipNode}
           </div>
 
           {/* Center Column: Canvas Area (Expands to available space) */}
@@ -3020,6 +3189,7 @@ const App: React.FC = () => {
               grid={history.present} 
               setGrid={setGrid} 
               activeTool={activeTool}
+              lineShape={lineShape}
               activeColor={activeColor}
               setActiveColor={setActiveColor}
               width={canvasSize.width}
@@ -3249,7 +3419,7 @@ const App: React.FC = () => {
                             )}
                           </div>
                           <div className="text-[10px] text-slate-500 font-mono uppercase">
-                            {project.width}x{project.height} • {new Date(project.updatedAt.toDate()).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                            {project.width}x{project.height} • {formatProjectDate(project.updatedAt, language === 'en' ? 'en-US' : 'ru-RU')}
                           </div>
                           
                           <div className="absolute top-3 right-3 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
